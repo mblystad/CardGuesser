@@ -1,11 +1,14 @@
+import argparse
 import random
+import secrets
 import difflib
 from flask import Flask, request, session, redirect, url_for
+from markupsafe import escape
 import requests
 
 app = Flask(__name__)
-app.secret_key = 'a-secret-key'  # Needed for sessions to work
-counter = 0
+app.secret_key = secrets.token_hex(32)
+app.config['OFFLINE'] = False
 
 tribes = [
     "goblin", "elf", "vampire", "merfolk", "dragon", "zombie", "angel", "wizard",
@@ -39,23 +42,36 @@ tribe_mechanics = {
 description = ["not ohio", "unslay", "nerfed", "simp", "non-sigma"]
 
 def get_random_card_image_url(tribe):
-    url = f"https://api.scryfall.com/cards/search?q=t:{tribe}+type:creature"
-    response = requests.get(url)
-    data = response.json()
+    try:
+        response = requests.get(
+            "https://api.scryfall.com/cards/random",
+            params={"q": f"type:creature type:{tribe}"},
+            headers={
+                "User-Agent": "MTGCardGuesser/1.0",
+                "Accept": "application/json;q=0.9,*/*;q=0.8",
+            },
+            timeout=6,
+        )
+        response.raise_for_status()
+        card = response.json()
+    except (requests.RequestException, ValueError):
+        return None, []
 
-    if 'data' in data and data['data']:
-        random_card = random.choice(data['data'])
-        image_url = random_card['image_uris']['normal'] if 'image_uris' in random_card else None
-        colors = random_card.get('colors', [])
-        return image_url, colors
-    return None, []
+    image_url = (card.get("image_uris") or {}).get("normal")
+    if not image_url:
+        image_url = next(
+            (face.get("image_uris", {}).get("normal") for face in card.get("card_faces", [])
+             if face.get("image_uris", {}).get("normal")),
+            None,
+        )
+    return image_url, card.get("colors") or []
+
 
 @app.route('/')
 def home():
     session["chosen_tribe"] = random.choice(tribes)
     chosen = session["chosen_tribe"]
     hint = tribe_mechanics.get(chosen, "Mystery")
-    print(f"🔍 The tribe to guess is: {chosen}")
 
     return f'''
     <body style="font-family:'Comic Sans MS', cursive; text-align:center; margin-top:50px;">
@@ -70,7 +86,7 @@ def home():
 
 @app.route('/guess', methods=['POST'])
 def guess():
-    user_tribe = request.form['tribe'].strip().lower()
+    user_tribe = request.form.get('tribe', '').strip().lower()
     chosen_tribe = session.get('chosen_tribe', None)
 
     if not chosen_tribe:
@@ -79,14 +95,20 @@ def guess():
     matches = difflib.get_close_matches(user_tribe, tribes, n=1, cutoff=0.7)
 
     if matches and matches[0] == chosen_tribe:
-        global counter
-        counter += 1
-        image_url, colors = get_random_card_image_url(chosen_tribe)
+        session.pop("chosen_tribe", None)
+        session["counter"] = counter = session.get("counter", 0) + 1
+        if app.config["OFFLINE"]:
+            image_url, colors = None, []
+            reward = "<p>Offline reward: one imaginary tribe token.</p>"
+        else:
+            image_url, colors = get_random_card_image_url(chosen_tribe)
+            reward = (f'<img src="{escape(image_url)}" alt="MTG card">' if image_url
+                      else "<p>Card image unavailable. Your correct guess still counts.</p>")
 
         color_hex = {
             'W': '#f8f3e3',
             'U': '#cce2ff',
-            'B': '#2f2f2f',
+            'B': '#dfd4e8',
             'R': '#ffcccc',
             'G': '#d7f5d3'
         }
@@ -98,7 +120,7 @@ def guess():
             <h1 style="font-size:45px; font-weight:bold;">
                 Congratulations!<br>I was thinking of the {matches[0]}s. But no matter what I am thinking of, goblins own my heart.
             </h1>
-            <img src="{image_url}" alt="MTG Card">
+            {reward}
             <br><br>
             <form action="/" method="get">
                 <button type="submit" style="font-size: 18px; padding: 10px 15px;">Play Again, you have {counter} correct guesses now.</button>
@@ -106,10 +128,10 @@ def guess():
         </body>
         '''
     else:
-        corrected = matches[0] if matches else user_tribe
+        corrected = matches[0] if matches else (user_tribe or "unnamed")
         return f'''
         <body style="font-family:'Comic Sans MS', cursive; text-align:center; margin-top:50px;">
-            <h2>That was a good guess, but I do not like the {corrected} tribe.<br>
+            <h2>That was a good guess, but I do not like the {escape(corrected)} tribe.<br>
             Everyone knows they are {random.choice(description)} 😞.</h2>
             <form action="/" method="get">
                 <button type="submit" style="font-size: 18px; padding: 10px 15px;">Try Again</button>
@@ -118,4 +140,9 @@ def guess():
         '''
 
 if __name__ == "__main__":
-    app.run(debug=True)
+    parser = argparse.ArgumentParser(description="Play the Magic: The Gathering Tribe Guesser locally.")
+    parser.add_argument("--offline", action="store_true", help="Use a text-only reward without contacting Scryfall.")
+    parser.add_argument("--port", type=int, default=5000, help="Local port (default: 5000).")
+    args = parser.parse_args()
+    app.config["OFFLINE"] = args.offline
+    app.run(host="127.0.0.1", port=args.port, debug=False)
